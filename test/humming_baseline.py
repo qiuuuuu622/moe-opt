@@ -1,59 +1,69 @@
-"""严格对齐最新 vLLM `--moe-backend humming` (TP1 / 无 EP, W4A16) 真实执行路径的对标封装。
+"""严格对齐最新 SGLang 主线 Humming W4A16 MoE (TP1 / 无 EP, GemmType.INDEXED) 真实生产执行路径。
 
-对照 vLLM 源码：
-  - vllm/model_executor/layers/fused_moe/experts/fused_humming_moe.py :: HummingIndexedExperts.apply()
-  - vllm/model_executor/layers/quantization/utils/humming/activation.py :: get_humming_activation(SILU)
-  - vllm/model_executor/layers/fused_moe/moe_fused_mul_sum.py :: moe_fused_mul_sum
+对照 SGLang 主线源码：
+  - python/sglang/srt/layers/moe/moe_runner/humming.py :: HummingRunnerCore._run_indexed_gemm()
+  - python/sglang/kernels/aot/python/sgl_kernel/moe.py :: moe_align_block_size
+  - python/sglang/kernels/aot/python/sgl_kernel/elementwise.py :: silu_and_mul
+  - python/sglang/kernels/ops/moe/moe_fused_mul_sum.py :: moe_fused_mul_sum
 
 在 TP1 (use_ep=False) + W4A16 (compressed-tensors uint4 symmetric, group_size=128, BF16 activation) 下，
-最新 vLLM 的真实 5 步执行路径为：
-  1. moe_align_block_size          (vLLM CUDA 算子；若环境未装 vLLM 则回退到本地 moe_align_block_size)
-  2. process_input("w13")          (W4A16 BF16 激活为 no-op，0 kernel)
-  3. humming_forward("w13")        (Humming 官方 CUDA Indexed MoE GEMM1, top_k=top_k, valid_shape_m=T*top_k)
-  4. process_input("w2", SILU)     (Humming 官方 CUDA process_input: binary_split + fast PTX ex2.approx.ftz SiLU)
-  5. humming_forward("w2")         (Humming 官方 CUDA Indexed MoE GEMM2, top_k=1, valid_shape_m=T*top_k)
-  6. moe_fused_mul_sum             (vLLM 融合加权求和算子；若未装 vLLM 则回退到同逻辑实现)
+SGLang 主线的真实 5 步生产执行路径为：
+  1. sgl_kernel.moe_align_block_size  (CUDA C++ Shared-Memory 单核；若未装 sgl-kernel 则回退到 vLLM / 本地 Triton)
+  2. humming_forward("w13")           (Humming SM90 WGMMA Indexed MoE GEMM1, top_k=top_k, valid_shape_m=T*top_k)
+  3. sgl_kernel.silu_and_mul          (CUDA C++ 向量化 SiLU*Mul；若未装 sgl-kernel 则回退到 Humming CUDA process_input)
+  4. humming_forward("w2")            (Humming SM90 WGMMA Indexed MoE GEMM2, top_k=1, valid_shape_m=T*top_k)
+  5. moe_fused_mul_sum                (SGLang 主线原版融合加权求和 kernel，与 SGLang 源码逐行一致)
+
+同时复现 SGLang `prepare_buffers()` 的双 workspace ping-pong 显存复用，确保对比 100% 公平。
 """
 
 from contextlib import nullcontext
 import json
 import torch
+import triton
 
 from moe_opt.moe_align_block_size import moe_align_block_size as _local_moe_align_block_size
+from sglang_moe_fused_mul_sum import moe_fused_mul_sum as _sglang_moe_fused_mul_sum
 
-# 与 vllm/model_executor/layers/quantization/utils/humming/activation.py 逐字符一致的 SiLU 表达式
-_VLLM_EXP_FTZ = (
+_FAST_EXP_FTZ = (
     "[](float x) { float y; "
     'asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x * 1.4426950408889634f)); '
     "return y; }"
 )
-_VLLM_SILU_AND_MUL_IMPL = f"(__fdividef(a, 1.f + {_VLLM_EXP_FTZ}(-a))) * b"
+_HUMMING_SILU_AND_MUL_IMPL = f"(__fdividef(a, 1.f + {_FAST_EXP_FTZ}(-a))) * b"
 
 
 def _nvtx_range(name: str, enabled: bool):
     return torch.cuda.nvtx.range(name) if enabled else nullcontext()
 
 
-def _try_import_vllm_moe_helpers():
-    vllm_align = None
-    vllm_mul_sum = None
+def _try_import_sgl_kernel_ops():
+    sgl_align = None
+    sgl_silu = None
+    try:
+        from sgl_kernel import moe_align_block_size as _sgl_align
+
+        sgl_align = _sgl_align
+    except Exception:
+        pass
+    try:
+        from sgl_kernel import silu_and_mul as _sgl_silu
+
+        sgl_silu = _sgl_silu
+    except Exception:
+        pass
+    return sgl_align, sgl_silu
+
+
+def _try_import_vllm_align():
     try:
         from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
             moe_align_block_size as _vllm_align,
         )
 
-        vllm_align = _vllm_align
+        return _vllm_align
     except Exception:
-        pass
-    try:
-        from vllm.model_executor.layers.fused_moe.moe_fused_mul_sum import (
-            moe_fused_mul_sum as _vllm_mul_sum,
-        )
-
-        vllm_mul_sum = _vllm_mul_sum
-    except Exception:
-        pass
-    return vllm_align, vllm_mul_sum
+        return None
 
 
 def _pick_block_m(tuning_list: list, valid_shape_m: int) -> int:
@@ -63,7 +73,49 @@ def _pick_block_m(tuning_list: list, valid_shape_m: int) -> int:
     return 64
 
 
+def sgl_kernel_moe_align_block_size(
+    sgl_align_fn,
+    topk_ids: torch.Tensor,
+    block_size: int,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """严格对齐 SGLang `moe_align_block_size` 对 `sgl_kernel.moe_align_block_size` 的调用。
+
+    注意：sgl_kernel 0.3.x 约定最后 1 个槽位为 sentinel/invalid expert，
+    因此实际传入 `sgl_num_experts = num_experts + 1`（否则最后一个有效专家 E-1 会被截断）。
+    """
+    numel = topk_ids.numel()
+    sgl_num_experts = num_experts + 1
+    max_num_tokens_padded = numel + sgl_num_experts * (block_size - 1)
+    if numel < sgl_num_experts:
+        max_num_tokens_padded = numel * block_size
+    # sgl_kernel 使用 int4 向量化填充，要求 4 对齐
+    max_num_tokens_padded = (max_num_tokens_padded + 3) // 4 * 4
+    max_num_m_blocks = triton.cdiv(max_num_tokens_padded, block_size)
+
+    dev = topk_ids.device
+    sorted_ids = torch.empty((max_num_tokens_padded,), dtype=torch.int32, device=dev)
+    sorted_ids.fill_(numel)
+    expert_ids = torch.zeros((max_num_m_blocks,), dtype=torch.int32, device=dev)
+    num_tokens_post_pad = torch.empty((1,), dtype=torch.int32, device=dev)
+    cumsum_buffer = torch.zeros((sgl_num_experts + 1,), dtype=torch.int32, device=dev)
+
+    sgl_align_fn(
+        topk_ids,
+        sgl_num_experts,
+        block_size,
+        sorted_ids,
+        expert_ids,
+        num_tokens_post_pad,
+        cumsum_buffer,
+        pad_sorted_token_ids=True,
+    )
+    return sorted_ids, expert_ids, num_tokens_post_pad
+
+
 class HummingW4A16MoE:
+    """对齐 SGLang 主线 `HummingRunnerCore._run_indexed_gemm` 的 W4A16 生产全栈基线。"""
+
     def __init__(
         self,
         w13_packed: torch.Tensor,  # [E, 2I, H // 8] int32
@@ -75,19 +127,22 @@ class HummingW4A16MoE:
     ):
         try:
             from humming.config import GemmType
-            from humming.forward import may_process_input
-            from humming.layer import HummingLayer
+            from humming.forward import humming_forward, may_process_input
+            from humming.ops.utils import init_humming_launcher
+            from humming.schema.compressed_tensors import CompressedTensorsWeightSchema
+            from humming.transform import prepare_layer_config, transform_humming_tensors
             from humming.tune import get_heuristics_config
         except ImportError as e:
             raise ImportError(
                 "未检测到 humming-kernels，请先在 GPU 机器安装：\n"
-                "  pip install humming-kernels\n"
-                "或：\n"
-                "  pip install git+https://github.com/vllm-project/humming.git"
+                '  uv pip install "humming-kernels[cu13]"  # 或 [cu12]'
             ) from e
 
+        init_humming_launcher()
+        self._humming_forward = humming_forward
         self._may_process_input = may_process_input
-        self._vllm_align, self._vllm_mul_sum = _try_import_vllm_moe_helpers()
+        self._sgl_align, self._sgl_silu = _try_import_sgl_kernel_ops()
+        self._vllm_align = None if self._sgl_align is not None else _try_import_vllm_align()
 
         E, two_i, h_div_8 = w13_packed.shape
         H = h_div_8 * 8
@@ -98,52 +153,62 @@ class HummingW4A16MoE:
         self.two_i = two_i
         self.group_size = group_size
         self.dtype = dtype
+        device = w13_packed.device
 
-        weight_cfg = {
-            "dtype": "uint4",
-            "group_size": group_size,
-            "scale_dtype": "bfloat16" if dtype == torch.bfloat16 else "float16",
-            "has_zero_point": False,
-        }
-        input_cfg = {"dtype": "bfloat16" if dtype == torch.bfloat16 else "float16"}
+        schema = CompressedTensorsWeightSchema(
+            format="pack-quantized",
+            type="int",
+            num_bits=4,
+            strategy="group",
+            symmetric=True,
+            group_size=group_size,
+        )
+        hschema = schema.to_humming_schema(dtype)
 
         # GEMM1 (w13): [T, H] x [E, 2I, H]^T -> [T * top_k, 2I]
-        self.layer_w13 = HummingLayer(
+        self.cfg_w13 = prepare_layer_config(
             shape_n=two_i,
             shape_k=H,
+            weight_schema=hschema,
             num_experts=E,
-            weight_config=dict(weight_cfg),
-            input_config=dict(input_cfg),
             torch_dtype=dtype,
-        ).to(w13_packed.device)
-        self.layer_w13.load_from_tensors(
-            {"weight": w13_packed.contiguous(), "weight_scale": w13_scales.contiguous()}
+            device=device,
         )
-        self.layer_w13.transform()
+        t_w13 = transform_humming_tensors(
+            self.cfg_w13,
+            {"weight": w13_packed.contiguous(), "weight_scale": w13_scales.contiguous()},
+        )
+        self.w13_weight = t_w13["weight"]
+        self.w13_scale = t_w13["weight_scale"]
 
         # GEMM2 (w2): [T * top_k, I] x [E, H, I]^T -> [T * top_k, H]
-        self.layer_w2 = HummingLayer(
+        self.cfg_w2 = prepare_layer_config(
             shape_n=H,
             shape_k=I,
+            weight_schema=hschema,
             num_experts=E,
-            weight_config=dict(weight_cfg),
-            input_config=dict(input_cfg),
             torch_dtype=dtype,
-        ).to(w2_packed.device)
-        self.layer_w2.load_from_tensors(
-            {"weight": w2_packed.contiguous(), "weight_scale": w2_scales.contiguous()}
+            device=device,
         )
-        self.layer_w2.transform()
+        t_w2 = transform_humming_tensors(
+            self.cfg_w2,
+            {"weight": w2_packed.contiguous(), "weight_scale": w2_scales.contiguous()},
+        )
+        self.w2_weight = t_w2["weight"]
+        self.w2_scale = t_w2["weight_scale"]
 
-        # 与 vLLM HummingExpertsBase.init_humming_moe() 完全一致的启发式配置
+        # Stream-K / Split-K 同步锁 buffer（SGLang/Humming 共享 locks）
+        self.locks = torch.zeros((4096,), dtype=torch.int32, device=device)
+
+        # 与 SGLang HummingRunnerCore.get_humming_gemm_configs(GemmType.INDEXED) 完全一致
         self.tuning_w13 = get_heuristics_config(
-            layer_config=self.layer_w13.humming_config,
+            layer_config=self.cfg_w13,
             use_f16_accum=False,
             use_batch_invariant=False,
             gemm_type=GemmType.INDEXED,
         )
         self.tuning_w2 = get_heuristics_config(
-            layer_config=self.layer_w2.humming_config,
+            layer_config=self.cfg_w2,
             use_f16_accum=False,
             use_batch_invariant=False,
             gemm_type=GemmType.INDEXED,
@@ -158,26 +223,34 @@ class HummingW4A16MoE:
             }
         )
 
+        align_desc = (
+            "sgl_kernel CUDA"
+            if self._sgl_align is not None
+            else ("vLLM CUDA" if self._vllm_align is not None else "local Triton fallback (install sgl-kernel!)")
+        )
+        act_desc = (
+            "sgl_kernel CUDA silu_and_mul"
+            if self._sgl_silu is not None
+            else "Humming CUDA process_input(silu_and_mul)"
+        )
         print(
-            "[Humming Baseline] Path=vLLM HummingIndexedExperts (GemmType.INDEXED) | "
-            f"align={'vLLM CUDA' if self._vllm_align is not None else 'local Triton fallback'} | "
-            "act=Humming CUDA process_input(binary_split+ex2_ftz_silu) | "
-            f"reduce={'vLLM moe_fused_mul_sum' if self._vllm_mul_sum is not None else 'PyTorch fallback'}"
+            "[SGLang + Humming Baseline] Path=SGLang HummingRunnerCore._run_indexed_gemm (GemmType.INDEXED) | "
+            f"align={align_desc} | act={act_desc} | reduce=SGLang moe_fused_mul_sum"
         )
 
+    @property
+    def has_sgl_align(self) -> bool:
+        return self._sgl_align is not None
+
     def get_block_m(self, T: int, top_k: int) -> tuple[int, int]:
-        """返回 vLLM HummingIndexedExperts 在 valid_shape_m = T * top_k 下为 w13/w2 选定的 BLOCK_M。"""
         valid_shape_m = T * top_k
         return _pick_block_m(self.tuning_w13, valid_shape_m), _pick_block_m(self.tuning_w2, valid_shape_m)
 
     def align_block_size(self, topk_ids: torch.Tensor, block_size: int):
+        if self._sgl_align is not None:
+            return sgl_kernel_moe_align_block_size(self._sgl_align, topk_ids, block_size, self.E)
         if self._vllm_align is not None:
-            sorted_ids, expert_ids, num_tokens_padded = self._vllm_align(
-                topk_ids=topk_ids,
-                block_size=block_size,
-                num_experts=self.E,
-            )
-            return sorted_ids, expert_ids, num_tokens_padded
+            return self._vllm_align(topk_ids=topk_ids, block_size=block_size, num_experts=self.E)
         return _local_moe_align_block_size(topk_ids, block_size, self.E)
 
     def forward_gemm1(
@@ -192,12 +265,16 @@ class HummingW4A16MoE:
     ) -> torch.Tensor:
         if valid_shape_m is None:
             valid_shape_m = hidden.size(0) * top_k
-        return self.layer_w13(
+        return self._humming_forward(
+            self.cfg_w13,
             inputs=hidden,
+            weight=self.w13_weight,
+            weight_scale=self.w13_scale,
             outputs=outputs,
             sorted_ids=sorted_ids,
             expert_ids=blk_eids,
             num_tokens_padded=n_pad,
+            locks=self.locks,
             compute_config=self.compute_config_str,
             tuning_config=self.tuning_w13_str,
             top_k=top_k,
@@ -209,14 +286,16 @@ class HummingW4A16MoE:
         gate_up_out: torch.Tensor,
         outputs: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """与 vLLM HummingIndexedExperts.process_input('w2', activation=SILU) 一致的 Humming CUDA 激活算子。"""
+        """优先调用 SGLang 主线 `sgl_kernel.silu_and_mul`，否则回退到 Humming CUDA process_input。"""
+        if self._sgl_silu is not None:
+            return self._sgl_silu(gate_up_out, out=outputs)
         act, _, _ = self._may_process_input(
-            self.layer_w2.humming_config,
+            self.cfg_w2,
             inputs=gate_up_out,
             outputs=outputs,
             layout="normal",
             activation_type="binary_split",
-            activation_impl=_VLLM_SILU_AND_MUL_IMPL,
+            activation_impl=_HUMMING_SILU_AND_MUL_IMPL,
         )
         return act
 
@@ -231,12 +310,16 @@ class HummingW4A16MoE:
     ) -> torch.Tensor:
         if valid_shape_m is None:
             valid_shape_m = act.size(0)
-        return self.layer_w2(
+        return self._humming_forward(
+            self.cfg_w2,
             inputs=act,
+            weight=self.w2_weight,
+            weight_scale=self.w2_scale,
             outputs=outputs,
             sorted_ids=sorted_ids,
             expert_ids=blk_eids,
             num_tokens_padded=n_pad,
+            locks=self.locks,
             compute_config=self.compute_config_str,
             tuning_config=self.tuning_w2_str,
             top_k=1,
@@ -245,26 +328,37 @@ class HummingW4A16MoE:
 
     def forward_reduce(
         self,
-        down_out: torch.Tensor,  # [T * top_k, H]
+        down_out: torch.Tensor,      # [T * top_k, H]
         topk_weights: torch.Tensor,  # [T, top_k]
-        topk_ids: torch.Tensor,  # [T, top_k]
+        topk_ids: torch.Tensor,      # [T, top_k]
         output: torch.Tensor | None = None,
     ) -> torch.Tensor:
         T, top_k = topk_ids.shape
         H = down_out.size(-1)
         if output is None:
             output = torch.empty((T, H), dtype=down_out.dtype, device=down_out.device)
-        if self._vllm_mul_sum is not None:
-            self._vllm_mul_sum(
-                inputs=down_out.view(T, top_k, H),
-                topk_weights=topk_weights,
-                topk_ids=topk_ids,
-                expert_map=None,
-                outputs=output,
-                num_valid_tokens=None,
-            )
-            return output
-        return down_out.view(T, top_k, H).mul_(topk_weights.to(down_out.dtype).unsqueeze(-1)).sum(dim=1)
+        return _sglang_moe_fused_mul_sum(
+            inputs=down_out.view(T, top_k, H),
+            topk_weights=topk_weights,
+            outputs=output,
+            topk_ids=topk_ids,
+            is_ep=False,
+        )
+
+    def _prepare_pingpong_buffers(self, T: int, top_k: int, device: torch.device) -> dict[str, torch.Tensor]:
+        """对齐 SGLang `HummingRunnerCore.prepare_buffers()` 的双 workspace 复用逻辑。"""
+        num_tasks = T * top_k
+        # 顺序: gate_up_output(ws1) -> activation_output(ws0) -> down_output(ws1) -> output(ws0)
+        ws0_elems = max(num_tasks * self.I, T * self.H)
+        ws1_elems = max(num_tasks * self.two_i, num_tasks * self.H)
+        ws0 = torch.empty((ws0_elems,), dtype=self.dtype, device=device)
+        ws1 = torch.empty((ws1_elems,), dtype=self.dtype, device=device)
+        return {
+            "gate_up_output": ws1[: num_tasks * self.two_i].view(num_tasks, self.two_i),
+            "activation_output": ws0[: num_tasks * self.I].view(num_tasks, self.I),
+            "down_output": ws1[: num_tasks * self.H].view(num_tasks, self.H),
+            "output": ws0[: T * self.H].view(T, self.H),
+        }
 
     def forward(
         self,
@@ -277,11 +371,11 @@ class HummingW4A16MoE:
         top_k = topk_ids.shape[1]
         num_tasks = T * top_k
         bm1, bm2 = self.get_block_m(T, top_k)
+        buffers = self._prepare_pingpong_buffers(T, top_k, hidden.device)
 
-        with _nvtx_range("humming_align", nvtx):
+        with _nvtx_range("humming_sgl_align", nvtx):
             sorted_ids_1, blk_eids_1, n_pad_1 = self.align_block_size(topk_ids, bm1)
 
-        cache1 = torch.empty((num_tasks, self.two_i), dtype=hidden.dtype, device=hidden.device)
         with _nvtx_range("humming_gemm1", nvtx):
             self.forward_gemm1(
                 hidden,
@@ -290,20 +384,18 @@ class HummingW4A16MoE:
                 n_pad_1,
                 top_k=top_k,
                 valid_shape_m=num_tasks,
-                outputs=cache1,
+                outputs=buffers["gate_up_output"],
             )
 
-        act_buf = torch.empty((num_tasks, self.I), dtype=hidden.dtype, device=hidden.device)
-        with _nvtx_range("humming_process_input_silu", nvtx):
-            act = self.forward_activation(cache1, outputs=act_buf)
+        with _nvtx_range("humming_sgl_silu_mul", nvtx):
+            act = self.forward_activation(buffers["gate_up_output"], outputs=buffers["activation_output"])
 
         if bm2 == bm1:
             sorted_ids_2, blk_eids_2, n_pad_2 = sorted_ids_1, blk_eids_1, n_pad_1
         else:
-            with _nvtx_range("humming_align_2", nvtx):
+            with _nvtx_range("humming_sgl_align_2", nvtx):
                 sorted_ids_2, blk_eids_2, n_pad_2 = self.align_block_size(topk_ids, bm2)
 
-        down_out = torch.empty((num_tasks, H), dtype=hidden.dtype, device=hidden.device)
         with _nvtx_range("humming_gemm2", nvtx):
             self.forward_gemm2(
                 act,
@@ -311,9 +403,10 @@ class HummingW4A16MoE:
                 blk_eids_2,
                 n_pad_2,
                 valid_shape_m=num_tasks,
-                outputs=down_out,
+                outputs=buffers["down_output"],
             )
 
-        final_out = torch.empty((T, H), dtype=hidden.dtype, device=hidden.device)
-        with _nvtx_range("humming_moe_fused_mul_sum", nvtx):
-            return self.forward_reduce(down_out, topk_weights, topk_ids, output=final_out)
+        with _nvtx_range("humming_sgl_mul_sum", nvtx):
+            return self.forward_reduce(
+                buffers["down_output"], topk_weights, topk_ids, output=buffers["output"]
+            )

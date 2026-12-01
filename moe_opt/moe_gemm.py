@@ -4,6 +4,81 @@ import triton.language as tl
 
 
 @triton.jit
+def _dequant_lo_bf16x2(b_packed, b_scale_2d):
+    """SM90 PTX 双通道反量化（低 4 位）：2 个 uint8 + 2 个 bf16 scale -> 2 个 bf16 权重。
+    等价于 (((b_packed & 0xF) - 8) * b_scale)，零 I2F，2 权重共用 1 条 lop3/sub.bf16x2/mul.bf16x2。
+    """
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b32 x, t, mask, base, zp, zero;
+            mov.b32       zero, 0;
+            mov.b32       mask, 0x000F000F;
+            mov.b32       base, 0x43004300;
+            mov.b32       zp,   0x43084308;
+            cvt.u32.u16   x, $1;
+            prmt.b32      t, x, zero, 0x4140;
+            lop3.b32      t, t, mask, base, 0xEA;
+            sub.bf16x2    t, t, zp;
+            mul.bf16x2    $0, t, $2;
+        }
+        """,
+        constraints="=r,h,r",
+        args=[b_packed, b_scale_2d],
+        dtype=tl.bfloat16,
+        is_pure=True,
+        pack=2,
+    )
+
+
+@triton.jit
+def _dequant_hi_bf16x2(b_packed, b_scale_2d):
+    """SM90 PTX 双通道反量化（高 4 位）：2 个 uint8 + 2 个 bf16 scale -> 2 个 bf16 权重。
+    等价于 ((((b_packed >> 4) & 0xF) - 8) * b_scale)，零 I2F，2 权重共用 1 条 lop3/sub.bf16x2/mul.bf16x2。
+    """
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b32 x, t, mask, base, zp, zero;
+            mov.b32       zero, 0;
+            mov.b32       mask, 0x000F000F;
+            mov.b32       base, 0x43004300;
+            mov.b32       zp,   0x43084308;
+            cvt.u32.u16   x, $1;
+            prmt.b32      t, x, zero, 0x4140;
+            shr.b32       t, t, 4;
+            lop3.b32      t, t, mask, base, 0xEA;
+            sub.bf16x2    t, t, zp;
+            mul.bf16x2    $0, t, $2;
+        }
+        """,
+        constraints="=r,h,r",
+        args=[b_packed, b_scale_2d],
+        dtype=tl.bfloat16,
+        is_pure=True,
+        pack=2,
+    )
+
+
+def _get_autotune_configs():
+    return [
+        triton.Config({"BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 8}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 8}, num_warps=4, num_stages=4),
+        triton.Config({"BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 8}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 8}, num_warps=4, num_stages=4),
+        triton.Config({"BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 8}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_SIZE_N": 128, "GROUP_SIZE_M": 8}, num_warps=8, num_stages=4),
+        triton.Config({"BLOCK_SIZE_N": 256, "GROUP_SIZE_M": 8}, num_warps=8, num_stages=3),
+        triton.Config({"BLOCK_SIZE_N": 256, "GROUP_SIZE_M": 8}, num_warps=8, num_stages=4),
+    ]
+
+
+@triton.autotune(
+    configs=_get_autotune_configs(),
+    key=["N", "K", "EM", "FUSE_SWIGLU", "SPLIT_K"],
+    reset_to_zero=["c_ptr"],
+)
+@triton.jit
 def fused_moe_kernel(
     a_ptr, b_ptr, b_scale_str, c_ptr,
     topk_weights_ptr,       # [num_tasks]
@@ -80,25 +155,20 @@ def fused_moe_kernel(
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
     for k_start in range(k_begin, k_end, BLOCK_SIZE_K):
-        a0 = tl.load(a_ptrs0, mask=task_mask[:, None], other=0.0)
-        a1 = tl.load(a_ptrs1, mask=task_mask[:, None], other=0.0)
-        b_packed = tl.load(b_ptrs)
+        a0 = tl.load(a_ptrs0, mask=task_mask[:, None], other=0.0, eviction_policy="evict_last")
+        a1 = tl.load(a_ptrs1, mask=task_mask[:, None], other=0.0, eviction_policy="evict_last")
+        b_packed = tl.load(b_ptrs, eviction_policy="evict_first")
 
         g_idx = k_start // QUANT_GROUP_SIZE
-        b_scale = tl.load(b_scale_base + g_idx * stride_bsk)
+        b_scale = tl.load(b_scale_base + g_idx * stride_bsk, eviction_policy="evict_last")
+        b_scale_2d = tl.broadcast_to(b_scale[None, :], (HALF_BK, BLOCK_SIZE_N))
 
-        # 零 I2F 位运算反量化（BF16 指数位注入 0x4300 = 128.0，减 136.0 = 128 + 8）
-        b0 = (
-            ((b_packed & 0xF).to(tl.uint16) | 0x4300).to(tl.bfloat16, bitcast=True)
-            - 136.0
-        ) * b_scale[None, :]
-        acc = tl.dot(a0, b0.to(a_ptr.dtype.element_ty), acc=acc)
+        # Humming 同款 SM90 PTX 双通道 bf16x2 反量化（先算 b0 立刻 dot 释放寄存器，再算 b1）
+        b0 = _dequant_lo_bf16x2(b_packed, b_scale_2d)
+        acc = tl.dot(a0, b0, acc=acc)
 
-        b1 = (
-            (((b_packed >> 4) & 0xF).to(tl.uint16) | 0x4300).to(tl.bfloat16, bitcast=True)
-            - 136.0
-        ) * b_scale[None, :]
-        acc = tl.dot(a1, b1.to(a_ptr.dtype.element_ty), acc=acc)
+        b1 = _dequant_hi_bf16x2(b_packed, b_scale_2d)
+        acc = tl.dot(a1, b1, acc=acc)
 
         a_ptrs0 += BLOCK_SIZE_K * stride_ak
         a_ptrs1 += BLOCK_SIZE_K * stride_ak
@@ -148,14 +218,14 @@ def invoke_fused_moe_gemm(
     fuse_swiglu: bool = False,
     group_size: int = 128,
     block_size_m: int = 16,
-    block_size_n: int = 128,
+    block_size_n: int = 128,    # 由 @triton.autotune 自动选择，此处保留参数兼容旧调用方
     block_size_k: int = 64,
-    group_size_m: int = 8,
+    group_size_m: int = 8,      # 由 @triton.autotune 自动选择
     split_k: int = 1,
     out_top_k_div: int = 1,
 ):
     assert b.dtype == torch.uint8, f"Expected packed uint8 weight, got {b.dtype}"
-    assert a.dtype == torch.bfloat16 and b_scale.dtype == torch.bfloat16, "BF16 bit-hack dequant requires bfloat16"
+    assert a.dtype == torch.bfloat16 and b_scale.dtype == torch.bfloat16, "PTX bf16x2 dequant requires bfloat16"
     E, K_half, N = b.shape
     K = K_half * 2
     assert block_size_k % 32 == 0 and K % block_size_k == 0
@@ -169,10 +239,11 @@ def invoke_fused_moe_gemm(
     num_valid_tasks = topk_weights.numel()
     assert c.shape[0] * out_top_k_div == num_valid_tasks
 
-    grid = (
-        triton.cdiv(EM, block_size_m) * triton.cdiv(N, block_size_n),
-        split_k,
-    )
+    def grid(META):
+        return (
+            triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
+            META["SPLIT_K"],
+        )
 
     fused_moe_kernel[grid](
         a,
@@ -202,11 +273,7 @@ def invoke_fused_moe_gemm(
         TOP_K_DIV=top_k_div,
         QUANT_GROUP_SIZE=group_size,
         BLOCK_SIZE_M=block_size_m,
-        BLOCK_SIZE_N=block_size_n,
         BLOCK_SIZE_K=block_size_k,
-        GROUP_SIZE_M=group_size_m,
         SPLIT_K=split_k,
         OUT_TOP_K_DIV=out_top_k_div,
-        num_warps=4,
-        num_stages=3,
     )

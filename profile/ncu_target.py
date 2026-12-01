@@ -12,8 +12,8 @@ NVTX Range 命名约定：
       ours_gemm1 -> ours_gemm1_fused -> ours_gemm2 -> humming_gemm1 -> humming_gemm2
       (若加 --ours-only，仅跑前 3 个)
   - 端到端对比 (--mode ours_e2e / humming_e2e / all_e2e):
-      ours_e2e (含 ours_align / ours_gemm1_fused / ours_gemm2 / ours_reduce_sum)
-      humming_e2e (含 humming_align / humming_gemm1 / humming_silu_mul / humming_gemm2 / humming_reduce_sum)
+      ours_e2e (含 ours_align / ours_gemm1[_splitk|_fused] / ours_gemm2[_splitk] / ours_reduce_sum)
+      humming_e2e (对齐 SGLang 主线：humming_sgl_align / humming_gemm1 / humming_sgl_silu_mul / humming_gemm2 / humming_sgl_mul_sum)
 """
 
 import argparse
@@ -78,7 +78,6 @@ def main():
     two_i = 2 * args.I
     num_tasks = args.T * args.top_k
 
-    # -------- 1. 数据与权重准备（在 profiler 之外） --------
     weights = make_w4a16_weights(args.H, args.I, args.E, group_size=args.group_size, seed=42)
     hidden, tw, tids = make_activations(args.T, args.H, args.E, args.top_k, seed=100 + args.T)
     act = torch.randn((num_tasks, args.I), dtype=hidden.dtype, device=hidden.device) * 0.1
@@ -202,7 +201,6 @@ def main():
         f"tasks={[name for name, _ in tasks]} | flush_l2={not args.no_flush_l2}"
     )
 
-    # -------- 3. 精确打点抓取区（配合 ncu --profile-from-start off） --------
     cudart = torch.cuda.cudart()
     cudart.cudaProfilerStart()
     for name, fn in tasks:
