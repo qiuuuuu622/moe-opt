@@ -1,8 +1,10 @@
-"""Standalone copy of SGLang main `python/sglang/kernels/ops/moe/moe_fused_mul_sum.py`.
+"""Standalone copy of SGLang ``moe_fused_mul_sum`` for baseline reduction parity.
 
-Only replaces `sglang.srt.utils.get_device_capability()` with `torch.cuda.get_device_capability()`
-so the exact SGLang production fused weighted-sum kernel runs without installing full sglang.
+Replaces ``sglang.srt.utils.get_device_capability()`` with ``torch.cuda.get_device_capability()``
+so the exact SGLang fused weighted-sum kernel runs without installing full sglang.
 """
+
+from __future__ import annotations
 
 import torch
 import triton
@@ -56,34 +58,18 @@ def moe_fused_mul_sum_kernel(
             )
             expert_mask = mapped_id >= 0
             b_val = tl.where(expert_mask, b_val, 0.0)
-            a_vec = tl.load(
-                a_base + n * size,
-                mask=mask & expert_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
+            a_vec = tl.load(a_base + n * size, mask=mask & expert_mask[:, None], other=0.0).to(tl.float32)
         elif has_topk_ids:
             id_val = tl.load(top_ids_ptr + offs_m * top_k + n, mask=m_mask, other=0)
             expert_mask = id_val >= 0
             b_val = tl.where(expert_mask, b_val, 0.0)
-            a_vec = tl.load(
-                a_base + n * size,
-                mask=mask & expert_mask[:, None],
-                other=0.0,
-            ).to(tl.float32)
+            a_vec = tl.load(a_base + n * size, mask=mask & expert_mask[:, None], other=0.0).to(tl.float32)
         else:
-            a_vec = tl.load(
-                a_base + n * size,
-                mask=mask,
-                other=0.0,
-            ).to(tl.float32)
+            a_vec = tl.load(a_base + n * size, mask=mask, other=0.0).to(tl.float32)
         acc += a_vec * b_val[:, None]
 
     out_ptrs = outputs_ptr + (offs_m * size)[:, None] + offs_k[None, :]
-    tl.store(
-        out_ptrs,
-        acc.to(outputs_ptr.dtype.element_ty),
-        mask=mask,
-    )
+    tl.store(out_ptrs, acc.to(outputs_ptr.dtype.element_ty), mask=mask)
 
 
 def _heuristic_config(
@@ -93,6 +79,7 @@ def _heuristic_config(
     element_size: int,
     device: torch.device,
 ):
+    del top_k
     is_fp32 = element_size > 2
     major, _ = torch.cuda.get_device_capability(device)
     is_sm90_plus = major >= 9
@@ -100,32 +87,31 @@ def _heuristic_config(
 
     if is_sm90_plus:
         if is_fp32:
-            BLOCK_M = 1 if num_tokens <= 4 else 2
+            block_m = 1 if num_tokens <= 4 else 2
+        elif num_tokens <= 4:
+            block_m = 1
+        elif num_tokens <= 128:
+            block_m = 2
         else:
-            if num_tokens <= 4:
-                BLOCK_M = 1
-            elif num_tokens <= 128:
-                BLOCK_M = 2
-            else:
-                BLOCK_M = 4
+            block_m = 4
     elif is_fp32:
         if num_tokens <= 4:
-            BLOCK_M = 1
+            block_m = 1
         elif num_tokens <= 32:
-            BLOCK_M = 2
+            block_m = 2
         else:
-            BLOCK_M = 4
+            block_m = 4
     else:
         if num_tokens <= 4:
-            BLOCK_M = 1
+            block_m = 1
         elif num_tokens <= 32:
-            BLOCK_M = 2
+            block_m = 2
         elif num_tokens <= 128:
-            BLOCK_M = 4
+            block_m = 4
         elif num_tokens <= 1024:
-            BLOCK_M = 16
+            block_m = 16
         else:
-            BLOCK_M = 8
+            block_m = 8
 
     if is_fp32:
         max_block_k = 256
@@ -133,10 +119,9 @@ def _heuristic_config(
         max_block_k = 512
     else:
         max_block_k = 1024
-    BLOCK_K = min(triton.next_power_of_2(size), max_block_k)
-    BLOCK_K = max(BLOCK_K, 256)
+    block_k = max(min(triton.next_power_of_2(size), max_block_k), 256)
 
-    total = BLOCK_M * BLOCK_K
+    total = block_m * block_k
     if is_fp32:
         num_warps = max(8, min(16, total // 64))
     else:
@@ -151,7 +136,7 @@ def _heuristic_config(
     else:
         num_stages = 4 if total <= 2048 else 2
 
-    return BLOCK_M, BLOCK_K, num_warps, num_stages
+    return block_m, block_k, num_warps, num_stages
 
 
 def moe_fused_mul_sum(
@@ -163,10 +148,9 @@ def moe_fused_mul_sum(
     routed_scaling_factor: float | None = None,
     is_ep: bool = False,
 ) -> torch.Tensor:
-    assert inputs.ndim == 3
-    assert topk_weights.ndim == 2
-    assert inputs.is_contiguous()
-    assert topk_weights.is_contiguous()
+    del is_ep
+    assert inputs.ndim == 3 and topk_weights.ndim == 2
+    assert inputs.is_contiguous() and topk_weights.is_contiguous()
     assert inputs.dtype in (torch.float32, torch.float16, torch.bfloat16)
     assert topk_weights.dtype in (torch.float32, torch.float16, torch.bfloat16)
 
@@ -175,17 +159,12 @@ def moe_fused_mul_sum(
     if outputs is None:
         outputs = torch.empty(output_shape, dtype=inputs.dtype, device=inputs.device)
 
-    assert outputs.shape == output_shape
-    assert topk_weights.shape == (num_tokens, top_k)
+    assert outputs.shape == output_shape and topk_weights.shape == (num_tokens, top_k)
 
-    BLOCK_M, BLOCK_K, num_warps, num_stages = _heuristic_config(
-        num_tokens,
-        top_k,
-        size,
-        inputs.element_size(),
-        inputs.device,
+    block_m, block_k, num_warps, num_stages = _heuristic_config(
+        num_tokens, top_k, size, inputs.element_size(), inputs.device
     )
-    grid = (triton.cdiv(size, BLOCK_K) * triton.cdiv(num_tokens, BLOCK_M),)
+    grid = (triton.cdiv(size, block_k) * triton.cdiv(num_tokens, block_m),)
     moe_fused_mul_sum_kernel[grid](
         inputs,
         topk_weights,
@@ -199,8 +178,8 @@ def moe_fused_mul_sum(
         top_k,
         size,
         1.0 if routed_scaling_factor is None else routed_scaling_factor,
-        BLOCK_M,
-        BLOCK_K,
+        block_m,
+        block_k,
         num_warps=num_warps,
         num_stages=num_stages,
     )

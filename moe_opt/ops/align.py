@@ -1,3 +1,7 @@
+"""O(N + E) three-kernel MoE token-to-expert block alignment."""
+
+from __future__ import annotations
+
 import torch
 import triton
 import triton.language as tl
@@ -5,17 +9,17 @@ import triton.language as tl
 
 @triton.jit
 def _align_hist_and_init_kernel(
-    topk_ids_ptr,            # [num_tasks]
-    expert_counts_ptr,       # [num_experts]（已清零）
-    sorted_task_ids_ptr,     # [max_padded_rows]
-    block_expert_ids_ptr,    # [max_num_m_blocks]
+    topk_ids_ptr,
+    expert_counts_ptr,
+    sorted_task_ids_ptr,
+    block_expert_ids_ptr,
     num_tasks,
     max_padded_rows,
     max_num_m_blocks,
     NUM_EXPERTS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    """一次并行完成：刷哨兵值 (sorted_task_ids=num_tasks, block_expert_ids=-1) + O(N) 原子直方图计数。"""
+    """Initialize sentinel entries and accumulate per-expert token histograms."""
     offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
 
     tl.store(sorted_task_ids_ptr + offs, num_tasks, mask=offs < max_padded_rows)
@@ -29,16 +33,16 @@ def _align_hist_and_init_kernel(
 
 @triton.jit
 def _align_scan_kernel(
-    expert_counts_ptr,       # [num_experts]
-    seg_start_ptr,           # [num_experts]（只读副本，供填 block_expert_ids）
-    seg_end_ptr,             # [num_experts]
-    write_cursor_ptr,        # [num_experts]（scatter 原子游标初始值 = seg_start）
-    num_padded_rows_ptr,     # [1]
+    expert_counts_ptr,
+    seg_start_ptr,
+    seg_end_ptr,
+    write_cursor_ptr,
+    num_padded_rows_ptr,
     NUM_EXPERTS: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_E: tl.constexpr,
 ):
-    """单 CTA 无循环 O(E) 前缀和：计算每个专家对齐后的段起止下标和总填充行数。"""
+    """Single-CTA prefix sum computing block-aligned segment bounds per expert."""
     e = tl.arange(0, BLOCK_E)
     e_mask = e < NUM_EXPERTS
     cnt = tl.load(expert_counts_ptr + e, mask=e_mask, other=0)
@@ -55,21 +59,19 @@ def _align_scan_kernel(
 
 @triton.jit
 def _align_scatter_and_blocks_kernel(
-    topk_ids_ptr,            # [num_tasks]
-    seg_start_ptr,           # [num_experts]
-    seg_end_ptr,             # [num_experts]
-    write_cursor_ptr,        # [num_experts]
-    sorted_task_ids_ptr,     # [max_padded_rows]
-    block_expert_ids_ptr,    # [max_num_m_blocks]
+    topk_ids_ptr,
+    seg_start_ptr,
+    seg_end_ptr,
+    write_cursor_ptr,
+    sorted_task_ids_ptr,
+    block_expert_ids_ptr,
     num_tasks,
     n_scatter_ctas,
     NUM_EXPERTS: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
     BLOCK_S: tl.constexpr,
 ):
-    """前 n_scatter_ctas 个 CTA 并行原子 scatter 写 sorted_task_ids；
-    后 NUM_EXPERTS 个 CTA 每专家 1 个，直接写出对应的 block_expert_ids（零 2D 比较矩阵）。
-    """
+    """Scatter task IDs into expert segments and populate per-block expert IDs."""
     pid = tl.program_id(0)
     if pid < n_scatter_ctas:
         idx = pid * BLOCK_S + tl.arange(0, BLOCK_S)
@@ -87,7 +89,24 @@ def _align_scatter_and_blocks_kernel(
             tl.store(block_expert_ids_ptr + offs, e, mask=offs < end_blk)
 
 
-def moe_align_block_size(topk_ids: torch.Tensor, block_size: int, num_experts: int):
+def moe_align_block_size(
+    topk_ids: torch.Tensor,
+    block_size: int,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Group routed token-expert assignments into ``block_size``-aligned blocks.
+
+    Args:
+        topk_ids: ``[T, top_k]`` int32 expert indices on CUDA.
+        block_size: M-tile alignment granularity.
+        num_experts: Total number of experts ``E``.
+
+    Returns:
+        Tuple ``(sorted_task_ids, block_expert_ids, num_padded_rows)`` where:
+        - ``sorted_task_ids``: ``[max_padded_rows]`` int32 task indices (padded with ``num_tasks``).
+        - ``block_expert_ids``: ``[max_num_m_blocks]`` int32 expert ID per M-block (padded with ``-1``).
+        - ``num_padded_rows``: ``[1]`` int32 active padded row count.
+    """
     assert topk_ids.is_cuda
     topk_flat = topk_ids.reshape(-1).contiguous()
     num_tasks = topk_flat.numel()
@@ -105,27 +124,48 @@ def moe_align_block_size(topk_ids: torch.Tensor, block_size: int, num_experts: i
     seg_end = torch.empty(num_experts, dtype=torch.int32, device=dev)
     write_cursor = torch.empty(num_experts, dtype=torch.int32, device=dev)
 
-    BLOCK_INIT = 256
-    n_init_ctas = triton.cdiv(max(num_tasks, max_padded_rows, max_num_m_blocks), BLOCK_INIT)
+    block_init = 256
+    n_init_ctas = triton.cdiv(max(num_tasks, max_padded_rows, max_num_m_blocks), block_init)
     _align_hist_and_init_kernel[(n_init_ctas,)](
-        topk_flat, expert_counts, sorted_task_ids, block_expert_ids,
-        num_tasks, max_padded_rows, max_num_m_blocks,
-        NUM_EXPERTS=num_experts, BLOCK=BLOCK_INIT, num_warps=4,
+        topk_flat,
+        expert_counts,
+        sorted_task_ids,
+        block_expert_ids,
+        num_tasks,
+        max_padded_rows,
+        max_num_m_blocks,
+        NUM_EXPERTS=num_experts,
+        BLOCK=block_init,
+        num_warps=4,
     )
 
-    BLOCK_E = max(16, triton.next_power_of_2(num_experts))
+    block_e = max(16, triton.next_power_of_2(num_experts))
     _align_scan_kernel[(1,)](
-        expert_counts, seg_start, seg_end, write_cursor, num_padded_rows,
-        NUM_EXPERTS=num_experts, BLOCK_SIZE_M=block_size, BLOCK_E=BLOCK_E,
-        num_warps=4 if BLOCK_E >= 128 else 2,
+        expert_counts,
+        seg_start,
+        seg_end,
+        write_cursor,
+        num_padded_rows,
+        NUM_EXPERTS=num_experts,
+        BLOCK_SIZE_M=block_size,
+        BLOCK_E=block_e,
+        num_warps=4 if block_e >= 128 else 2,
     )
 
-    BLOCK_S = 128
-    n_scatter_ctas = triton.cdiv(num_tasks, BLOCK_S)
+    block_s = 128
+    n_scatter_ctas = triton.cdiv(num_tasks, block_s)
     _align_scatter_and_blocks_kernel[(n_scatter_ctas + num_experts,)](
-        topk_flat, seg_start, seg_end, write_cursor, sorted_task_ids, block_expert_ids,
-        num_tasks, n_scatter_ctas,
-        NUM_EXPERTS=num_experts, BLOCK_SIZE_M=block_size, BLOCK_S=BLOCK_S,
+        topk_flat,
+        seg_start,
+        seg_end,
+        write_cursor,
+        sorted_task_ids,
+        block_expert_ids,
+        num_tasks,
+        n_scatter_ctas,
+        NUM_EXPERTS=num_experts,
+        BLOCK_SIZE_M=block_size,
+        BLOCK_S=block_s,
         num_warps=2,
     )
     return sorted_task_ids, block_expert_ids, num_padded_rows

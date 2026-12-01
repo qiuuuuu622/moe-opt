@@ -1,10 +1,18 @@
 [build-system]
-requires = ["setuptools"]
+requires = ["setuptools>=61.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "moe-opt"
-version = "0.1.0"
+version = "0.2.0"
+description = "Hopper SM90 W4A16 Fused MoE kernels (CuTe DSL and Triton)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4"]
+
+[project.optional-dependencies]
+triton = ["triton>=3.0"]
+cute = ["nvidia-cutlass-dsl>=4.8"]
 
 [tool.setuptools.packages.find]
 include = ["moe_opt*"]
