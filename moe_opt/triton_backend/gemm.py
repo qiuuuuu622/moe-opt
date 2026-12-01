@@ -1,3 +1,7 @@
+"""Autotuned Triton W4A16 Indexed-MoE GEMM with SM90 PTX bf16x2 dequantization."""
+
+from __future__ import annotations
+
 import torch
 import triton
 import triton.language as tl
@@ -5,9 +9,7 @@ import triton.language as tl
 
 @triton.jit
 def _dequant_lo_bf16x2(b_packed, b_scale_2d):
-    """SM90 PTX 双通道反量化（低 4 位）：2 个 uint8 + 2 个 bf16 scale -> 2 个 bf16 权重。
-    等价于 (((b_packed & 0xF) - 8) * b_scale)，零 I2F，2 权重共用 1 条 lop3/sub.bf16x2/mul.bf16x2。
-    """
+    """Dequantize low nibbles of two uint8 values to bf16x2: ``((q & 0xF) - 8) * scale``."""
     return tl.inline_asm_elementwise(
         asm="""
         {
@@ -33,9 +35,7 @@ def _dequant_lo_bf16x2(b_packed, b_scale_2d):
 
 @triton.jit
 def _dequant_hi_bf16x2(b_packed, b_scale_2d):
-    """SM90 PTX 双通道反量化（高 4 位）：2 个 uint8 + 2 个 bf16 scale -> 2 个 bf16 权重。
-    等价于 ((((b_packed >> 4) & 0xF) - 8) * b_scale)，零 I2F，2 权重共用 1 条 lop3/sub.bf16x2/mul.bf16x2。
-    """
+    """Dequantize high nibbles of two uint8 values to bf16x2: ``(((q >> 4) & 0xF) - 8) * scale``."""
     return tl.inline_asm_elementwise(
         asm="""
         {
@@ -60,7 +60,7 @@ def _dequant_hi_bf16x2(b_packed, b_scale_2d):
     )
 
 
-def _get_autotune_configs():
+def _get_autotune_configs() -> list[triton.Config]:
     return [
         triton.Config({"BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 8}, num_warps=4, num_stages=3),
         triton.Config({"BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 8}, num_warps=4, num_stages=4),
@@ -80,14 +80,18 @@ def _get_autotune_configs():
 )
 @triton.jit
 def fused_moe_kernel(
-    a_ptr, b_ptr, b_scale_str, c_ptr,
-    topk_weights_ptr,       # [num_tasks]
-    sorted_task_ids_ptr,    # [EM]
-    block_expert_ids_ptr,   # [EM // BLOCK_SIZE_M]
-    num_padded_rows_ptr,    # [1]
-    N, K, EM,
-    num_valid_tasks,        # num_tasks = T * top_k
-
+    a_ptr,
+    b_ptr,
+    b_scale_ptr,
+    c_ptr,
+    topk_weights_ptr,
+    sorted_task_ids_ptr,
+    block_expert_ids_ptr,
+    num_padded_rows_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tasks,
     stride_am,
     stride_ak,
     stride_be,
@@ -98,7 +102,6 @@ def fused_moe_kernel(
     stride_bsn,
     stride_cm,
     stride_cn,
-
     MUL_ROUTED_WEIGHT: tl.constexpr,
     QUANT_GROUP_SIZE: tl.constexpr,
     FUSE_SWIGLU: tl.constexpr,
@@ -110,6 +113,7 @@ def fused_moe_kernel(
     SPLIT_K: tl.constexpr,
     OUT_TOP_K_DIV: tl.constexpr,
 ):
+    """Indexed-MoE W4A16 GEMM with optional Split-K reduction and fused SwiGLU epilogue."""
     pid = tl.program_id(axis=0)
     pid_k = tl.program_id(axis=1)
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
@@ -140,17 +144,15 @@ def fused_moe_kernel(
     task_ids = tl.load(sorted_task_ids_ptr + offs_slot).to(tl.int64)
     task_mask = task_ids < num_valid_tasks
 
-    HALF_BK: tl.constexpr = BLOCK_SIZE_K // 2
+    half_bk: tl.constexpr = BLOCK_SIZE_K // 2
     offs_n = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
-    offs_k0 = tl.arange(0, HALF_BK).to(tl.int64)
-    offs_k1 = HALF_BK + offs_k0
+    offs_k0 = tl.arange(0, half_bk).to(tl.int64)
+    offs_k1 = half_bk + offs_k0
 
-    # Indexed GEMM 间接寻址；b 为 [E, K // 2, N]（N 维连续）
     a_ptrs0 = a_ptr + (task_ids // TOP_K_DIV)[:, None] * stride_am + (k_begin_i64 + offs_k0)[None, :] * stride_ak
     a_ptrs1 = a_ptr + (task_ids // TOP_K_DIV)[:, None] * stride_am + (k_begin_i64 + offs_k1)[None, :] * stride_ak
     b_ptrs = b_ptr + eid * stride_be + (k_begin_i64 // 2 + offs_k0)[:, None] * stride_bk + offs_n[None, :] * stride_bn
-    # b_scale 为 [E, K // g, N]
-    b_scale_base = b_scale_str + eid * stride_bse + offs_n * stride_bsn
+    b_scale_base = b_scale_ptr + eid * stride_bse + offs_n * stride_bsn
 
     acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
 
@@ -161,9 +163,8 @@ def fused_moe_kernel(
 
         g_idx = k_start // QUANT_GROUP_SIZE
         b_scale = tl.load(b_scale_base + g_idx * stride_bsk, eviction_policy="evict_last")
-        b_scale_2d = tl.broadcast_to(b_scale[None, :], (HALF_BK, BLOCK_SIZE_N))
+        b_scale_2d = tl.broadcast_to(b_scale[None, :], (half_bk, BLOCK_SIZE_N))
 
-        # Humming 同款 SM90 PTX 双通道 bf16x2 反量化（先算 b0 立刻 dot 释放寄存器，再算 b1）
         b0 = _dequant_lo_bf16x2(b_packed, b_scale_2d)
         acc = tl.dot(a0, b0, acc=acc)
 
@@ -172,7 +173,7 @@ def fused_moe_kernel(
 
         a_ptrs0 += BLOCK_SIZE_K * stride_ak
         a_ptrs1 += BLOCK_SIZE_K * stride_ak
-        b_ptrs += HALF_BK * stride_bk
+        b_ptrs += half_bk * stride_bk
 
     if SPLIT_K > 1:
         if MUL_ROUTED_WEIGHT:
@@ -205,10 +206,10 @@ def fused_moe_kernel(
 
 
 def invoke_fused_moe_gemm(
-    a: torch.Tensor,            # [T, H] or [num_tasks, I]
-    b: torch.Tensor,            # [E, K // 2, N] uint8 (N contiguous)
-    b_scale: torch.Tensor,      # [E, K // group_size, N]
-    c: torch.Tensor,            # [num_tasks, N] or [T, H] fp32 when split_k > 1 & out_top_k_div = top_k
+    a: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    c: torch.Tensor,
     topk_weights: torch.Tensor,
     sorted_task_ids: torch.Tensor,
     block_expert_ids: torch.Tensor,
@@ -218,31 +219,43 @@ def invoke_fused_moe_gemm(
     fuse_swiglu: bool = False,
     group_size: int = 128,
     block_size_m: int = 16,
-    block_size_n: int = 128,    # 由 @triton.autotune 自动选择，此处保留参数兼容旧调用方
+    block_size_n: int = 128,
     block_size_k: int = 64,
-    group_size_m: int = 8,      # 由 @triton.autotune 自动选择
+    group_size_m: int = 8,
     split_k: int = 1,
     out_top_k_div: int = 1,
-):
+) -> None:
+    """Launch ``fused_moe_kernel`` for a single MoE projection.
+
+    Args:
+        a: ``[T, H]`` or ``[num_tasks, I]`` bf16 activations.
+        b: ``[E, K // 2, N]`` uint8 repacked weights (``N`` contiguous).
+        b_scale: ``[E, K // group_size, N]`` bf16 group scales.
+        c: ``[num_tasks, N]`` (or ``[num_tasks, N // 2]`` when ``fuse_swiglu=True``;
+            zeroed fp32 buffer when ``split_k > 1``).
+        block_size_n: Ignored at runtime (selected by ``@triton.autotune``); kept for API symmetry.
+        group_size_m: Ignored at runtime (selected by ``@triton.autotune``); kept for API symmetry.
+    """
+    del block_size_n, group_size_m
     assert b.dtype == torch.uint8, f"Expected packed uint8 weight, got {b.dtype}"
     assert a.dtype == torch.bfloat16 and b_scale.dtype == torch.bfloat16, "PTX bf16x2 dequant requires bfloat16"
-    E, K_half, N = b.shape
-    K = K_half * 2
-    assert block_size_k % 32 == 0 and K % block_size_k == 0
-    assert group_size % block_size_k == 0 and K % group_size == 0
-    assert b_scale.shape == (E, K // group_size, N)
+    num_experts, k_half, n_dim = b.shape
+    k_dim = k_half * 2
+    assert block_size_k % 32 == 0 and k_dim % block_size_k == 0
+    assert group_size % block_size_k == 0 and k_dim % group_size == 0
+    assert b_scale.shape == (num_experts, k_dim // group_size, n_dim)
     if split_k > 1:
         assert not fuse_swiglu, "SPLIT_K > 1 cannot fuse SwiGLU inside GEMM1"
         assert c.dtype == torch.float32, "SPLIT_K > 1 expects a zeroed float32 output buffer"
 
-    EM = sorted_task_ids.numel()
+    em = sorted_task_ids.numel()
     num_valid_tasks = topk_weights.numel()
     assert c.shape[0] * out_top_k_div == num_valid_tasks
 
-    def grid(META):
+    def grid(meta):
         return (
-            triton.cdiv(EM, META["BLOCK_SIZE_M"]) * triton.cdiv(N, META["BLOCK_SIZE_N"]),
-            META["SPLIT_K"],
+            triton.cdiv(em, meta["BLOCK_SIZE_M"]) * triton.cdiv(n_dim, meta["BLOCK_SIZE_N"]),
+            meta["SPLIT_K"],
         )
 
     fused_moe_kernel[grid](
@@ -254,9 +267,9 @@ def invoke_fused_moe_gemm(
         sorted_task_ids,
         block_expert_ids,
         num_padded_rows,
-        N,
-        K,
-        EM,
+        n_dim,
+        k_dim,
+        em,
         num_valid_tasks,
         a.stride(0),
         a.stride(1),
