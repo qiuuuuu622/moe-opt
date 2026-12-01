@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+
+# macOS & IDE
+.DS_Store
+.vscode/
+.idea/
+
+# Profiling binary traces (kept locally)
+profiles/
+*.ncu-rep
+*.nsys-rep
+*.sqlite
+*.qdstrm
