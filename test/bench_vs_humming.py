@@ -11,7 +11,7 @@ for _p in (_TEST_DIR, _REPO_ROOT):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from moe_opt.fused_moe import fused_moe, fused_moe_ref
+from moe_opt.fused_moe import _select_split_k, fused_moe, fused_moe_ref
 from moe_opt.moe_align_block_size import moe_align_block_size
 from moe_opt.moe_gemm import invoke_fused_moe_gemm
 from humming_baseline import HummingW4A16MoE
@@ -242,6 +242,26 @@ def run_single_gemm_compare(
         )
 
 
+    # ---- 2C. moe_align_block_size 对比 (Ours Triton vs SGLang CUDA) ----
+    print("\n" + "=" * 88)
+    print(f"2C. moe_align_block_size 对比 (CUDA Graph) | E={E}, top_k={top_k}, Ours_BM={bm}")
+    print("=" * 88)
+    hdr_a = f"{'T':>4} | {'Tasks':>5} | {'H_BM':>4} | {'Ours_Align(us)':>14} | {'SGL_Align(us)':>13} | {'Ours/SGL':>9}"
+    print(hdr_a)
+    print("-" * len(hdr_a))
+    for T in token_list:
+        _, _, tids = make_activations(T, H, E, top_k, seed=100 + T)
+        h_bm1, _ = humming_moe.get_block_m(T, top_k)
+        fn_oa = lambda: moe_align_block_size(tids, bm, E)
+        fn_sa = lambda: humming_moe.align_block_size(tids, h_bm1)
+        fn_oa()
+        fn_sa()
+        torch.cuda.synchronize()
+        t_oa = bench_cuda_graph(fn_oa) * 1e3
+        t_sa = bench_cuda_graph(fn_sa) * 1e3
+        print(f"{T:>4} | {T * top_k:>5} | {h_bm1:>4} | {t_oa:>14.2f} | {t_sa:>13.2f} | {t_oa / t_sa:>8.2f}x")
+
+
 def run_e2e_compare(
     weights: dict,
     humming_moe: HummingW4A16MoE,
@@ -256,17 +276,18 @@ def run_e2e_compare(
     peak_bw_gbs: float,
     csv_rows: list[dict],
 ):
-    print("\n" + "=" * 144)
+    print("\n" + "=" * 154)
     print(
-        f"3. 端到端 Fused MoE 对比 (Eager + CUDA Graph) | H={H}, I={I}, E={E}, top_k={top_k}, g={group_size}, "
-        f"Ours_BM={bm} | {gpu_name}, 峰值={peak_bw_gbs:.0f} GB/s"
+        f"3. 端到端 Fused MoE 对比 (Eager + CUDA Graph): Ours (Triton W4A16) vs SGLang + Humming (W4A16) | "
+        f"H={H}, I={I}, E={E}, top_k={top_k}, g={group_size}, Ours_BM={bm} | {gpu_name}, 峰值={peak_bw_gbs:.0f} GB/s"
     )
-    print("=" * 144)
+    print("=" * 154)
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
     hdr = (
-        f"{'T':>4} | {'ActE':>4} | {'INT4(MB)':>8} | {'Roof(us)':>8} | "
-        f"{'Eager Ours_F':>12} | {'Eager Hum':>10} | "
-        f"{'Graph Ours_U':>12} | {'Graph Ours_F':>12} | {'Graph Hum':>10} | "
-        f"{'Ours_F BW%':>10} | {'Hum BW%':>7} | {'Ours_F/Hum':>10}"
+        f"{'T':>4} | {'ActE':>4} | {'SK1/2':>5} | {'INT4(MB)':>8} | {'Roof(us)':>8} | "
+        f"{'Eager Ours_F':>12} | {'Eager SGL+H':>11} | "
+        f"{'Graph Ours_U':>12} | {'Graph Ours_F':>12} | {'Graph SGL+H':>11} | "
+        f"{'Ours_F BW%':>10} | {'SGL+H BW%':>9} | {'Ours/SGL+H':>10}"
     )
     print(hdr)
     print("-" * len(hdr))
@@ -275,6 +296,8 @@ def run_e2e_compare(
         hidden, tw, tids = make_activations(T, H, E, top_k, seed=100 + T)
         active_experts = tids.unique().numel()
         h_bm1, _ = humming_moe.get_block_m(T, top_k)
+        sk1 = _select_split_k(T, top_k, 2 * I, H, 128, 64, num_sms)
+        sk2 = _select_split_k(T, top_k, H, I, 128, 64, num_sms)
 
         fn_ours_u = lambda: fused_moe(
             hidden, *weights["unfused"], tw, tids, group_size=group_size, fuse_swiglu=False, block_size_m=bm
@@ -303,10 +326,10 @@ def run_e2e_compare(
         ratio = graph_of / graph_h
 
         print(
-            f"{T:>4} | {active_experts:>4} | {w_mb:>8.2f} | {roof_us:>8.2f} | "
-            f"{eager_of:>10.2f}us | {eager_h:>8.2f}us | "
-            f"{graph_ou:>10.2f}us | {graph_of:>10.2f}us | {graph_h:>8.2f}us | "
-            f"{ours_bw_pct:>9.1f}% | {hum_bw_pct:>6.1f}% | {ratio:>9.2f}x"
+            f"{T:>4} | {active_experts:>4} | {f'{sk1}/{sk2}':>5} | {w_mb:>8.2f} | {roof_us:>8.2f} | "
+            f"{eager_of:>10.2f}us | {eager_h:>9.2f}us | "
+            f"{graph_ou:>10.2f}us | {graph_of:>10.2f}us | {graph_h:>9.2f}us | "
+            f"{ours_bw_pct:>9.1f}% | {hum_bw_pct:>8.1f}% | {ratio:>9.2f}x"
         )
         csv_rows.append(
             {
