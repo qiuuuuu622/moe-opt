@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moe-opt"
-version = "0.2.0"
-description = "Hopper SM90 W4A16 Fused MoE kernels (CuTe DSL and Triton)"
+version = "0.3.0"
+description = "Hopper SM90 Fused MoE kernels (CuTe DSL W4A16, MonoMoE SM90a, and Triton)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.4"]
@@ -16,3 +16,6 @@ cute = ["nvidia-cutlass-dsl>=4.8"]
 
 [tool.setuptools.packages.find]
 include = ["moe_opt*"]
+
+[tool.setuptools.package-data]
+"moe_opt.monomoe_backend" = ["csrc/*.cu", "csrc/src/*.h", "csrc/src/*.cuh", "csrc/src/*.cu"]
