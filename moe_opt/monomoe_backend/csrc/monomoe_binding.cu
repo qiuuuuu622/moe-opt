@@ -45,12 +45,18 @@ DeviceLaunchConfig query_device_launch_config(int device_id) {
 
   c10::cuda::CUDAGuard guard(device_id);
 
-  cudaError_t err = cudaFuncSetAttribute(megamoe_w4a16_kernel,
+  cudaError_t err = cudaFuncSetAttribute(megamoe_w4a16_kernel<0, 0, 0, 0>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          static_cast<int>(sizeof(SharedStorage)));
   TORCH_CHECK(err == cudaSuccess,
-              "cudaFuncSetAttribute(MaxDynamicSharedMemorySize=", sizeof(SharedStorage),
+              "cudaFuncSetAttribute(generic, MaxDynamicSharedMemorySize=", sizeof(SharedStorage),
               ") failed: ", cudaGetErrorString(err));
+  err = cudaFuncSetAttribute(megamoe_w4a16_kernel<2048, 512, 8, 128>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             static_cast<int>(sizeof(SharedStorage)));
+  TORCH_CHECK(err == cudaSuccess,
+              "cudaFuncSetAttribute(specialized, MaxDynamicSharedMemorySize=",
+              sizeof(SharedStorage), ") failed: ", cudaGetErrorString(err));
 
   int num_sms = 0;
   err = cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, device_id);
@@ -59,7 +65,8 @@ DeviceLaunchConfig query_device_launch_config(int device_id) {
 
   int active_blocks_per_sm = 0;
   err = cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-      &active_blocks_per_sm, megamoe_w4a16_kernel, THREADS_PER_CTA, sizeof(SharedStorage));
+      &active_blocks_per_sm, megamoe_w4a16_kernel<2048, 512, 8, 128>, THREADS_PER_CTA,
+      sizeof(SharedStorage));
   TORCH_CHECK(err == cudaSuccess && active_blocks_per_sm > 0,
               "cudaOccupancyMaxActiveBlocksPerMultiprocessor failed: ", cudaGetErrorString(err),
               " (active_blocks_per_sm=", active_blocks_per_sm, ")");
@@ -258,23 +265,45 @@ void megamoe_w4a16_forward(
   ws.down_done = reinterpret_cast<std::uint32_t*>(down_done.data_ptr());
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream(device_id);
-  megamoe_w4a16_kernel<<<cfg.grid_x, THREADS_PER_CTA, sizeof(SharedStorage), stream>>>(
-      reinterpret_cast<const __nv_bfloat16*>(hidden.data_ptr()),
-      tma.w13,
-      tma.s13,
-      tma.w2,
-      tma.s2,
-      topk_weights.data_ptr<float>(),
-      topk_ids.data_ptr<std::int32_t>(),
-      reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
-      ws,
-      num_tokens,
-      top_k,
-      num_experts,
-      hidden_size,
-      inter_size,
-      static_cast<int>(group_size),
-      cfg.num_sms);
+  if (hidden_size == 2048 && inter_size == 512 && top_k == 8 && group_size == 128) {
+    megamoe_w4a16_kernel<2048, 512, 8, 128>
+        <<<cfg.grid_x, THREADS_PER_CTA, sizeof(SharedStorage), stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(hidden.data_ptr()),
+            tma.w13,
+            tma.s13,
+            tma.w2,
+            tma.s2,
+            topk_weights.data_ptr<float>(),
+            topk_ids.data_ptr<std::int32_t>(),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+            ws,
+            num_tokens,
+            top_k,
+            num_experts,
+            hidden_size,
+            inter_size,
+            static_cast<int>(group_size),
+            cfg.num_sms);
+  } else {
+    megamoe_w4a16_kernel<0, 0, 0, 0>
+        <<<cfg.grid_x, THREADS_PER_CTA, sizeof(SharedStorage), stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(hidden.data_ptr()),
+            tma.w13,
+            tma.s13,
+            tma.w2,
+            tma.s2,
+            topk_weights.data_ptr<float>(),
+            topk_ids.data_ptr<std::int32_t>(),
+            reinterpret_cast<__nv_bfloat16*>(out.data_ptr()),
+            ws,
+            num_tokens,
+            top_k,
+            num_experts,
+            hidden_size,
+            inter_size,
+            static_cast<int>(group_size),
+            cfg.num_sms);
+  }
 
   const cudaError_t launch_err = cudaGetLastError();
   TORCH_CHECK(launch_err == cudaSuccess,
