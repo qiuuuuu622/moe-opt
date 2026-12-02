@@ -1,4 +1,4 @@
-"""FP32 reference implementation for compressed-tensors symmetric INT4 W4A16 MoE."""
+"""FP32 reference implementation for W4A16 (symmetric INT4) SwiGLU MoE."""
 
 from __future__ import annotations
 
@@ -40,18 +40,7 @@ def fused_moe_ref(
     topk_ids: torch.Tensor,
     group_size: int = 128,
 ) -> torch.Tensor:
-    """Reference W4A16 SwiGLU MoE computed in FP32 and cast back to ``hidden.dtype``.
-
-    Args:
-        hidden: ``[T, H]`` activation tensor.
-        w13_packed: ``[E, 2I, H // 8]`` int32 gate+up weights.
-        w13_scales: ``[E, 2I, H // group_size]`` scales.
-        w2_packed: ``[E, H, I // 8]`` int32 down weights.
-        w2_scales: ``[E, H, I // group_size]`` scales.
-        topk_weights: ``[T, top_k]`` routing weights.
-        topk_ids: ``[T, top_k]`` expert indices.
-        group_size: Quantization group size along ``K``.
-    """
+    """Reference W4A16 SwiGLU MoE computed in FP32 and cast back to ``hidden.dtype``."""
     num_tokens, hidden_size = hidden.shape
     out = torch.zeros((num_tokens, hidden_size), dtype=torch.float32, device=hidden.device)
     for eid in topk_ids.unique().tolist():

@@ -1,8 +1,8 @@
-"""W4A16 Mixture-of-Experts kernels for NVIDIA Hopper (SM90).
+"""Hopper (SM90) W4A16 Fused Mixture-of-Experts kernels.
 
 Public API:
-    - ``prepare_w4a16_weights(..., backend="cute" | "triton")``
-    - ``fused_moe(..., backend="cute" | "triton")``
+    - ``prepare_w4a16_weights(..., backend="cute" | "triton" | "monomoe")``
+    - ``fused_moe(..., backend="cute" | "triton" | "monomoe")``
     - ``fused_moe_ref``
     - ``moe_align_block_size`` / ``silu_and_mul``
 """
@@ -15,7 +15,7 @@ import torch
 
 from .reference import dequantize_int4_expert, fused_moe_ref
 
-Backend = Literal["cute", "triton"]
+Backend = Literal["cute", "triton", "monomoe"]
 
 
 def prepare_w4a16_weights(
@@ -52,7 +52,18 @@ def prepare_w4a16_weights(
             fuse_swiglu=fuse_swiglu,
             block_size_k=block_size_k,
         )
-    raise ValueError(f"Unknown backend: {backend!r} (expected 'cute' or 'triton')")
+    if backend == "monomoe":
+        from .monomoe_backend.repack import prepare_w4a16_weights as _prep_monomoe
+
+        return _prep_monomoe(
+            w13_packed,
+            w13_scales,
+            w2_packed,
+            w2_scales,
+            fuse_swiglu=fuse_swiglu,
+            group_size=group_size,
+        )
+    raise ValueError(f"Unknown backend: {backend!r} (expected 'cute', 'triton', or 'monomoe')")
 
 
 def fused_moe(
@@ -75,8 +86,16 @@ def fused_moe(
     if backend == "triton":
         from .triton_backend.moe import fused_moe as _fused_triton
 
-        return _fused_triton(hidden, w13, w13_scales, w2, w2_scales, topk_weights, topk_ids, **kwargs)
-    raise ValueError(f"Unknown backend: {backend!r} (expected 'cute' or 'triton')")
+        return _fused_triton(
+            hidden, w13, w13_scales, w2, w2_scales, topk_weights, topk_ids, **kwargs
+        )
+    if backend == "monomoe":
+        from .monomoe_backend.moe import fused_moe as _fused_monomoe
+
+        return _fused_monomoe(
+            hidden, w13, w13_scales, w2, w2_scales, topk_weights, topk_ids, **kwargs
+        )
+    raise ValueError(f"Unknown backend: {backend!r} (expected 'cute', 'triton', or 'monomoe')")
 
 
 def __getattr__(name: str):
@@ -96,12 +115,20 @@ def __getattr__(name: str):
         from .triton_backend.moe import fused_moe
 
         return fused_moe
+    if name == "fused_moe_monomoe":
+        from .monomoe_backend.moe import fused_moe
+
+        return fused_moe
     if name == "prepare_w4a16_weights_cute":
         from .cute_backend.repack import prepare_w4a16_weights as _fn
 
         return _fn
     if name == "prepare_w4a16_weights_triton":
         from .triton_backend.repack import prepare_w4a16_weights as _fn
+
+        return _fn
+    if name == "prepare_w4a16_weights_monomoe":
+        from .monomoe_backend.repack import prepare_w4a16_weights as _fn
 
         return _fn
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -112,11 +139,13 @@ __all__ = [
     "dequantize_int4_expert",
     "fused_moe",
     "fused_moe_cute",
+    "fused_moe_monomoe",
     "fused_moe_ref",
     "fused_moe_triton",
     "moe_align_block_size",
     "prepare_w4a16_weights",
     "prepare_w4a16_weights_cute",
+    "prepare_w4a16_weights_monomoe",
     "prepare_w4a16_weights_triton",
     "silu_and_mul",
 ]
