@@ -75,8 +75,10 @@ out = fused_moe(
 python3 test/test_monomoe.py --cpu-only
 python3 test/test_cute_moe.py --cpu-only
 
-# H100 MonoMoE W4A16 (1 kernel) vs CuTe SM90 vs SGLang + Humming
+# H100 MonoMoE W4A16 (1 kernel) vs CuTe SM90 vs SGLang + Humming (uniform or Zipf-skewed routing)
 python3 test/test_monomoe.py
+python3 test/test_monomoe.py --zipf-alpha 1.0
+python3 test/test_monomoe.py --zipf-alpha 1.5
 
 # H100 CuTe SM90 accuracy & CUDA Graph benchmark vs SGLang + Humming
 python3 test/test_cute_moe.py
@@ -101,3 +103,18 @@ TOKENS="1 64" bash profile/run_ncu_compare.sh
 | 16 | 103 | 49.87 | **93.62** | 100.79 | 105.84 | **0.93x** | **0.88x** |
 | 32 | 170 | 82.31 | **133.32** | 141.65 | 144.81 | **0.94x** | **0.92x** |
 | 64 | 225 | 108.94 | **165.96** | 171.81 | 178.58 | **0.97x** | **0.93x** |
+
+#### Skewed / Hot-Expert Routing (Zipf `α = 1.0` & `α = 1.5`, CUDA Graph E2E)
+
+Under realistic Zipfian hot-expert routing (`α = 1.0`, up to 56 tokens hitting a single expert at `T=64`), fewer active experts shrink total compute so eliminating multi-kernel launch/drain overhead yields even stronger speedups (`0.82x–0.94x` vs CuTe SM90 and `0.82x–0.96x` vs SGLang+Humming):
+
+| Routing | `T` | ActE | MaxTok/E | Roofline (us) | **MonoMoE (1-K)** | CuTe SM90 (us) | SGLang + Humming (us) | Mono / CuTe | Mono / SGL+Hum |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Zipf `α=1.0` | 1 | 8 | 1 | 3.87 | **31.24** | 37.89 | 38.31 | **0.82x** | **0.82x** |
+| Zipf `α=1.0` | 8 | 44 | 7 | 21.30 | **55.13** | 62.03 | 62.03 | **0.89x** | **0.89x** |
+| Zipf `α=1.0` | 16 | 69 | 12 | 33.41 | **75.64** | 82.45 | 86.32 | **0.92x** | **0.88x** |
+| Zipf `α=1.0` | 32 | 107 | 27 | 51.81 | **99.64** | 107.34 | 103.27 | **0.93x** | **0.96x** |
+| Zipf `α=1.0` | 64 | 155 | 56 | 75.05 | **126.88** | 134.68 | 135.11 | **0.94x** | **0.94x** |
+| Zipf `α=1.5` | 8 | 35 | 8 | 16.95 | **47.01** | 54.53 | 58.75 | **0.86x** | **0.80x** |
+| Zipf `α=1.5` | 32 | 71 | 32 | 34.38 | **80.14** | 87.52 | 82.51 | **0.92x** | **0.97x** |
+| Zipf `α=1.5` | 64 | 95 | 64 | 46.00 | **103.74** | 109.80 | **102.68** | **0.94x** | 1.01x |
