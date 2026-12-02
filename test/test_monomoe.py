@@ -240,6 +240,35 @@ def verify_cpu_contract() -> None:
     print("\nAll CPU contract, weight-sharing, and schedule tests passed.\n")
 
 
+def _make_routed_activations(
+    num_tokens: int,
+    hidden_size: int,
+    num_experts: int,
+    top_k: int,
+    *,
+    zipf_alpha: float = 0.0,
+    seed: int = 42,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Generate BF16 activations with uniform (alpha=0) or Zipfian skewed routing."""
+    from test.utils import make_activations
+
+    if zipf_alpha <= 0.0:
+        return make_activations(num_tokens, hidden_size, num_experts, top_k, seed=seed)
+
+    gen = torch.Generator(device="cuda").manual_seed(seed)
+    hidden = torch.randn((num_tokens, hidden_size), dtype=torch.bfloat16, device="cuda", generator=gen) * 0.1
+    ranks = torch.arange(1, num_experts + 1, dtype=torch.float32, device="cuda")
+    probs = ranks.pow(-zipf_alpha)
+    probs = probs / probs.sum()
+    u = torch.rand((num_tokens, num_experts), device="cuda", generator=gen).clamp(min=1e-7)
+    gumbel = -torch.log(-torch.log(u))
+    scores = torch.log(probs.unsqueeze(0) + 1e-12) + gumbel
+    top_vals, top_ids = torch.topk(scores, k=top_k, dim=-1)
+    top_ids = top_ids.to(torch.int32).contiguous()
+    top_weights = torch.softmax(top_vals, dim=-1).to(torch.float32).contiguous()
+    return hidden, top_weights, top_ids
+
+
 def run_gpu_tests_and_bench(args: argparse.Namespace) -> None:
     from moe_opt.cute_backend import fused_moe as cute_fused_moe
     from moe_opt.monomoe_backend import fused_moe as mono_fused_moe
@@ -249,7 +278,6 @@ def run_gpu_tests_and_bench(args: argparse.Namespace) -> None:
         bench_cuda_graph,
         check_accuracy,
         detect_gpu_peak_bw_gbs,
-        make_activations,
         make_raw_w4a16_weights,
         moe_int4_weight_bytes,
     )
@@ -287,10 +315,16 @@ def run_gpu_tests_and_bench(args: argparse.Namespace) -> None:
     )
 
     # 2a. Accuracy across all decode batch sizes T = 1..64.
-    print("\n2A. Accuracy vs FP32 Reference (T = 1, 2, 4, 8, 16, 32, 64):")
+    routing_desc = f"Zipf alpha={args.zipf_alpha:g}" if args.zipf_alpha > 0.0 else "Uniform"
+    print(f"\n2A. Accuracy vs FP32 Reference ({routing_desc}, T = 1, 2, 4, 8, 16, 32, 64):")
     for num_tokens in (1, 2, 4, 8, 16, 32, 64):
-        hidden, tw, tids = make_activations(
-            num_tokens, hidden_size, num_experts, top_k, seed=42 + num_tokens
+        hidden, tw, tids = _make_routed_activations(
+            num_tokens,
+            hidden_size,
+            num_experts,
+            top_k,
+            zipf_alpha=args.zipf_alpha,
+            seed=42 + num_tokens,
         )
         ref = fused_moe_ref(hidden, *raw_weights, tw, tids, group_size=group_size)
         out_m = mono_fused_moe(
@@ -309,8 +343,13 @@ def run_gpu_tests_and_bench(args: argparse.Namespace) -> None:
     # 2b. CUDA Graph multi-replay contamination & parity-flip verification.
     print("\n2B. CUDA Graph Multi-Replay Contamination Check (5 replays x different inputs):")
     for num_tokens in (1, 16, 64):
-        h_buf, tw_buf, tids_buf = make_activations(
-            num_tokens, hidden_size, num_experts, top_k, seed=900 + num_tokens
+        h_buf, tw_buf, tids_buf = _make_routed_activations(
+            num_tokens,
+            hidden_size,
+            num_experts,
+            top_k,
+            zipf_alpha=args.zipf_alpha,
+            seed=900 + num_tokens,
         )
         # Warmup before capture.
         _ = mono_fused_moe(h_buf, *shared_w, tw_buf, tids_buf, group_size=group_size)
@@ -322,8 +361,13 @@ def run_gpu_tests_and_bench(args: argparse.Namespace) -> None:
         torch.cuda.synchronize()
 
         for rep in range(5):
-            h_new, tw_new, tids_new = make_activations(
-                num_tokens, hidden_size, num_experts, top_k, seed=1000 + num_tokens * 10 + rep
+            h_new, tw_new, tids_new = _make_routed_activations(
+                num_tokens,
+                hidden_size,
+                num_experts,
+                top_k,
+                zipf_alpha=args.zipf_alpha,
+                seed=1000 + num_tokens * 10 + rep,
             )
             h_buf.copy_(h_new)
             tw_buf.copy_(tw_new)
@@ -351,30 +395,37 @@ def run_gpu_tests_and_bench(args: argparse.Namespace) -> None:
     gpu_name, peak_bw = detect_gpu_peak_bw_gbs(None)
     rows: list[dict] = []
 
-    print("\n" + "=" * 124)
+    print("\n" + "=" * 128)
     print(
-        f"3. End-to-End CUDA Graph Benchmark | MonoMoE W4A16 (1 kernel) vs CuTe SM90"
+        f"3. End-to-End CUDA Graph Benchmark ({routing_desc}) | MonoMoE W4A16 (1 kernel) vs CuTe SM90"
         f"{' vs SGLang+Humming' if humming is not None else ''} ({gpu_name}, {peak_bw:.0f} GB/s)"
     )
-    print("=" * 124)
+    print("=" * 128)
     if humming is not None:
         print(
-            f"{'T':>4} | {'ActE':>4} | {'Roof(us)':>8} | {'Mono(1-K)':>10} | {'CuTe SM90':>10} | "
+            f"{'T':>4} | {'ActE':>4} | {'MaxT/E':>6} | {'Roof(us)':>8} | {'Mono(1-K)':>10} | {'CuTe SM90':>10} | "
             f"{'SGL+Hum':>10} | {'Mono BW%':>8} | {'Mono/CuTe':>9} | {'Mono/SGL':>8}"
         )
-        print("-" * 100)
+        print("-" * 109)
     else:
         print(
-            f"{'T':>4} | {'ActE':>4} | {'Roof(us)':>8} | {'Mono(1-K)':>10} | {'CuTe SM90':>10} | "
+            f"{'T':>4} | {'ActE':>4} | {'MaxT/E':>6} | {'Roof(us)':>8} | {'Mono(1-K)':>10} | {'CuTe SM90':>10} | "
             f"{'Mono BW%':>8} | {'CuTe BW%':>8} | {'Mono/CuTe':>9}"
         )
-        print("-" * 86)
+        print("-" * 95)
 
     for num_tokens in args.tokens:
-        hidden, tw, tids = make_activations(
-            num_tokens, hidden_size, num_experts, top_k, seed=100 + num_tokens
+        hidden, tw, tids = _make_routed_activations(
+            num_tokens,
+            hidden_size,
+            num_experts,
+            top_k,
+            zipf_alpha=args.zipf_alpha,
+            seed=100 + num_tokens,
         )
-        act_e = tids.unique().numel()
+        counts = torch.bincount(tids.reshape(-1), minlength=num_experts)
+        act_e = int((counts > 0).sum().item())
+        max_tok_e = int(counts.max().item())
         w_bytes = moe_int4_weight_bytes(act_e, hidden_size, inter_size, group_size=group_size)
         roof_us = w_bytes / (peak_bw * 1e9) * 1e6
 
@@ -397,8 +448,10 @@ def run_gpu_tests_and_bench(args: argparse.Namespace) -> None:
         bw_c = (w_bytes / (tc * 1e-6) / 1e9) / peak_bw * 100.0
 
         row = dict(
+            routing=routing_desc,
             T=num_tokens,
             act_e=act_e,
+            max_tok_per_e=max_tok_e,
             roof_us=round(roof_us, 3),
             monomoe_us=round(tm, 3),
             cute_us=round(tc, 3),
@@ -411,12 +464,12 @@ def run_gpu_tests_and_bench(args: argparse.Namespace) -> None:
             row["humming_us"] = round(th, 3)
             row["mono_vs_humming"] = round(tm / th, 3)
             print(
-                f"{num_tokens:>4} | {act_e:>4} | {roof_us:>8.2f} | {tm:>8.2f}us | {tc:>8.2f}us | "
+                f"{num_tokens:>4} | {act_e:>4} | {max_tok_e:>6} | {roof_us:>8.2f} | {tm:>8.2f}us | {tc:>8.2f}us | "
                 f"{th:>8.2f}us | {bw_m:>7.1f}% | {tm/tc:>8.2f}x | {tm/th:>7.2f}x"
             )
         else:
             print(
-                f"{num_tokens:>4} | {act_e:>4} | {roof_us:>8.2f} | {tm:>8.2f}us | {tc:>8.2f}us | "
+                f"{num_tokens:>4} | {act_e:>4} | {max_tok_e:>6} | {roof_us:>8.2f} | {tm:>8.2f}us | {tc:>8.2f}us | "
                 f"{bw_m:>7.1f}% | {bw_c:>7.1f}% | {tm/tc:>8.2f}x"
             )
         rows.append(row)
@@ -441,6 +494,12 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=8)
     parser.add_argument("--group-size", type=int, default=128)
     parser.add_argument("--tokens", type=int, nargs="+", default=[1, 2, 4, 8, 16, 32, 64])
+    parser.add_argument(
+        "--zipf-alpha",
+        type=float,
+        default=0.0,
+        help="Zipf routing skew exponent (0.0=uniform, 1.0=moderate hot experts, 1.5=heavy skew)",
+    )
     parser.add_argument("--csv", type=str, default=None)
     args = parser.parse_args()
 
