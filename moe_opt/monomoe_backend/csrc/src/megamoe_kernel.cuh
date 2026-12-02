@@ -27,7 +27,8 @@
 
 namespace monomoe_w4a16 {
 
-__global__ void __launch_bounds__(THREADS_PER_CTA, 3) megamoe_w4a16_kernel(
+template <int kH = 0, int kI = 0, int kTopK = 0, int kGroupSize = 0>
+__global__ void __launch_bounds__(THREADS_PER_CTA, 2) megamoe_w4a16_kernel(
     const __nv_bfloat16* __restrict__ hidden,
     const __grid_constant__ CUtensorMap tma_w13,
     const __grid_constant__ CUtensorMap tma_s13,
@@ -53,7 +54,11 @@ __global__ void __launch_bounds__(THREADS_PER_CTA, 3) megamoe_w4a16_kernel(
   const int warp_idx = tidx / WARP_SIZE;
   const int lane_idx = tidx % WARP_SIZE;
   const int wg_idx = tidx / THREADS_PER_WG;
-  const int num_tasks = num_tokens * top_k;
+  const int H = (kH > 0) ? kH : hidden_size;
+  const int I = (kI > 0) ? kI : inter_size;
+  const int TK = (kTopK > 0) ? kTopK : top_k;
+  const int GS = (kGroupSize > 0) ? kGroupSize : group_size;
+  const int num_tasks = num_tokens * TK;
 
   // ── Prologue: Per-CTA launch parity, mbarrier init, next-parity scalar reset ─
 
@@ -89,7 +94,7 @@ __global__ void __launch_bounds__(THREADS_PER_CTA, 3) megamoe_w4a16_kernel(
 
   const int active_m_blocks = run_phase1_align(shm, topk_ids, ws, num_tasks, num_experts, parity,
                                                bidx, tidx, warp_idx, lane_idx);
-  const int up_n_dim = 2 * inter_size;
+  const int up_n_dim = 2 * I;
 
   // ── Phases 2 & 3: Warp-Specialized Persistent WGMMA Stages ─────────────────
 
@@ -104,8 +109,8 @@ __global__ void __launch_bounds__(THREADS_PER_CTA, 3) megamoe_w4a16_kernel(
     const int a_swiz_col = ((a_chunk & 7) ^ a_row) * 8;
 
     ProducerRingState ring{};
-    run_producer_stage<0>(shm, hidden, tma_w13, tma_s13, ws, active_m_blocks, up_n_dim, hidden_size,
-                          num_tasks, top_k, group_size, bidx, gdimx, num_sms, tidx, a_row, a_col,
+    run_producer_stage<0>(shm, hidden, tma_w13, tma_s13, ws, active_m_blocks, up_n_dim, H,
+                          num_tasks, TK, GS, bidx, gdimx, num_sms, tidx, a_row, a_col,
                           a_tile_k, a_swiz_col, ring);
 
     // Phase 2 -> Phase 3 CTA-level barrier: wait until all CTAs finish GEMM1 temp_act writes.
@@ -115,8 +120,8 @@ __global__ void __launch_bounds__(THREADS_PER_CTA, 3) megamoe_w4a16_kernel(
     }
     named_barrier_sync<2, THREADS_PER_WG>();
 
-    run_producer_stage<1>(shm, ws.temp_act, tma_w2, tma_s2, ws, active_m_blocks, hidden_size,
-                          inter_size, num_tasks, top_k, group_size, bidx, gdimx, num_sms, tidx,
+    run_producer_stage<1>(shm, ws.temp_act, tma_w2, tma_s2, ws, active_m_blocks, H,
+                          I, num_tasks, TK, GS, bidx, gdimx, num_sms, tidx,
                           a_row, a_col, a_tile_k, a_swiz_col, ring);
   } else {
     warpgroup_reg_alloc<CONSUMER_REGS>();
@@ -124,8 +129,8 @@ __global__ void __launch_bounds__(THREADS_PER_CTA, 3) megamoe_w4a16_kernel(
     const int tid_wg = tidx - THREADS_PER_WG;
     ConsumerRingState ring{};
 
-    run_consumer_stage<0>(shm, topk_weights, ws, active_m_blocks, up_n_dim, hidden_size, num_tasks,
-                          top_k, hidden_size, inter_size, bidx, gdimx, num_sms, tid_wg, ring);
+    run_consumer_stage<0>(shm, topk_weights, ws, active_m_blocks, up_n_dim, H, num_tasks,
+                          TK, H, I, bidx, gdimx, num_sms, tid_wg, ring);
 
     // Publish all GEMM1 temp_act writes for this CTA once (1 fence + 1 atomic per CTA).
     ptx_fence_acq_rel_gpu();
@@ -134,8 +139,8 @@ __global__ void __launch_bounds__(THREADS_PER_CTA, 3) megamoe_w4a16_kernel(
       ptx_atom_add_acq_rel_u32(&ws.up_done[parity], 1u);
     }
 
-    run_consumer_stage<1>(shm, topk_weights, ws, active_m_blocks, hidden_size, inter_size,
-                          num_tasks, top_k, hidden_size, inter_size, bidx, gdimx, num_sms, tid_wg,
+    run_consumer_stage<1>(shm, topk_weights, ws, active_m_blocks, H, I,
+                          num_tasks, TK, H, I, bidx, gdimx, num_sms, tid_wg,
                           ring);
   }
 
@@ -147,7 +152,7 @@ __global__ void __launch_bounds__(THREADS_PER_CTA, 3) megamoe_w4a16_kernel(
     ptx_atom_add_acq_rel_u32(&ws.down_done[parity], 1u);
   }
 
-  const int total_out_elems = num_tokens * hidden_size;
+  const int total_out_elems = num_tokens * H;
   const int needed_wb_ctas = (total_out_elems + THREADS_PER_CTA - 1) / THREADS_PER_CTA;
   const int wb_ctas = needed_wb_ctas < gdimx ? needed_wb_ctas : gdimx;
 

@@ -10,7 +10,7 @@ import torch
 from .jit import get_monomoe_module
 
 _BM = 8
-_NUM_M_ATOMS = 2
+_NUM_M_ATOMS = 4
 _THREADS_PER_WG = 128
 
 
